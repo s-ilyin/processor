@@ -22,7 +22,6 @@ const labelProcessor = "processor"
 //   - <ns>_retries_total{processor};
 //   - <ns>_tasks_in_flight{processor};
 //   - <ns>_running{processor};
-//   - <ns>_skipped_total{processor, reason};
 //   - <ns>_last_success_timestamp_seconds{processor}.
 //
 // По умолчанию <ns> = "processor".
@@ -34,7 +33,6 @@ type Observer struct {
 	retriesTotal         *prometheus.CounterVec
 	tasksInFlight        *prometheus.GaugeVec
 	running              *prometheus.GaugeVec
-	skippedTotal         *prometheus.CounterVec
 	lastSuccessTimestamp *prometheus.GaugeVec
 }
 
@@ -95,11 +93,6 @@ func NewObserver(reg prometheus.Registerer, opts ...Option) (*Observer, error) {
 			Name:      "running",
 			Help:      "Whether the processor is currently running (1) or not (0).",
 		}, []string{labelProcessor}),
-		skippedTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Namespace: cfg.namespace,
-			Name:      "skipped_total",
-			Help:      "Total number of skipped processor schedule ticks by reason.",
-		}, []string{labelProcessor, "reason"}),
 		lastSuccessTimestamp: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Namespace: cfg.namespace,
 			Name:      "last_success_timestamp_seconds",
@@ -115,7 +108,6 @@ func NewObserver(reg prometheus.Registerer, opts ...Option) (*Observer, error) {
 		observer.retriesTotal,
 		observer.tasksInFlight,
 		observer.running,
-		observer.skippedTotal,
 		observer.lastSuccessTimestamp,
 	}
 	for i, collector := range collectors {
@@ -181,10 +173,8 @@ func (o *Observer) StartAttempt(ctx context.Context, info processor.AttemptInfo)
 	}
 }
 
-// TaskSkipped реализует processor.Observer.
-func (o *Observer) TaskSkipped(_ context.Context, info processor.SkipInfo) {
-	o.skippedTotal.WithLabelValues(info.Processor, string(info.Reason)).Inc()
-}
+// TaskSkipped реализует processor.Observer. Метрика пропусков не ведётся.
+func (*Observer) TaskSkipped(context.Context, processor.SkipInfo) {}
 
 func taskOutcome(result processor.TaskResult) string {
 	switch {

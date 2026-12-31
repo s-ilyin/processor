@@ -27,6 +27,39 @@ var (
 	ErrShutdownTimeout = errors.New("processor: shutdown timeout")
 )
 
+type permanentError struct {
+	err error
+}
+
+func (e *permanentError) Error() string {
+	return e.err.Error()
+}
+
+func (e *permanentError) Unwrap() error {
+	return e.err
+}
+
+// Permanent помечает ошибку как неретраибельную. Процессор не повторяет
+// такую ошибку, даже если MaxAttempts > 1 и WithRetryIf разрешает повтор.
+// Nil возвращается как nil. Ошибка сохраняет исходную цепочку для [errors.Is]
+// и [errors.As].
+func Permanent(err error) error {
+	if err == nil {
+		return nil
+	}
+	if IsPermanent(err) {
+		return err
+	}
+	return &permanentError{err: err}
+}
+
+// IsPermanent сообщает, была ли ошибка или ошибка в её цепочке помечена
+// функцией Permanent.
+func IsPermanent(err error) bool {
+	var target *permanentError
+	return errors.As(err, &target)
+}
+
 // HandlerFunc — функция задачи. Возвращает wait (планировать следующую задачу
 // через Interval) и ошибку. При ошибке после исчерпания попыток или панике
 // следующая задача всегда планируется через Interval.
@@ -43,31 +76,50 @@ const (
 
 // Processor — периодический процессор задач.
 type Processor struct {
-	mu       sync.Mutex
-	state    lifecycleState
-	config   Config
-	observer Observer
-	fn       HandlerFunc
-	retryIf  func(error) bool
-	enable   func(context.Context) (bool, error)
+	mu                   sync.Mutex
+	state                lifecycleState
+	config               Config
+	observer             Observer
+	observerPanicHandler func(context.Context, ObserverPanicInfo)
+	fn                   HandlerFunc
+	retryIf              func(error) bool
+	enable               func(context.Context) (bool, error)
 
 	cancel context.CancelFunc
 	done   chan struct{}
 	wg     sync.WaitGroup
 }
 
+// ticketState — состояние одного слота-тикета. Поля принадлежат
+// единственной горутине event loop и не требуют синхронизации.
+type ticketState struct {
+	// running — на тикете выполняется задача.
+	running bool
+	// readyAt — момент, когда тикет снова будет готов; zero — готов сразу.
+	readyAt time.Time
+}
+
+// completion — результат задачи с номером освободившегося тикета.
+type completion struct {
+	ticket int
+	result TaskResult
+}
+
 // scheduler хранит состояние event loop. Поля принадлежат единственной
 // горутине loop и не требуют синхронизации.
 type scheduler struct {
 	processor   *Processor
-	active      int
-	completions chan TaskResult
+	tickets     []ticketState
+	completions chan completion
+	timer       *time.Timer // создаётся лениво при первом cooldown
 }
 
 // NewPeriodTask создаёт процессор периодических задач.
 //
 // Конфигурация и handler валидируются; при ошибке возвращается ошибка без
 // запуска горутин и без регистрации метрик.
+//
+//nolint:gocritic // Config передаётся по значению в публичном API
 func NewPeriodTask(c Config, fn HandlerFunc, opts ...Option) (*Processor, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
@@ -93,12 +145,13 @@ func NewPeriodTask(c Config, fn HandlerFunc, opts ...Option) (*Processor, error)
 	}
 
 	return &Processor{
-		state:    stateNew,
-		config:   c,
-		observer: observer,
-		fn:       fn,
-		retryIf:  retryIf,
-		enable:   o.enable,
+		state:                stateNew,
+		config:               c,
+		observer:             observer,
+		observerPanicHandler: o.observerPanicHandler,
+		fn:                   fn,
+		retryIf:              retryIf,
+		enable:               o.enable,
 	}, nil
 }
 
@@ -135,7 +188,9 @@ func (p *Processor) Start(ctx context.Context) error {
 	p.wg.Add(1) // event loop
 	p.mu.Unlock()
 
-	p.observer.StartProcessor(ctx, ProcessorInfo{Name: p.config.Name})
+	p.callObserver(ctx, "StartProcessor", func() {
+		p.observer.StartProcessor(ctx, ProcessorInfo{Name: p.config.Name})
+	})
 
 	go p.run(runCtx)
 	go p.finishShutdown(runCtx, done)
@@ -184,7 +239,9 @@ func (p *Processor) finishShutdown(ctx context.Context, done chan struct{}) {
 	<-ctx.Done()
 	p.wg.Wait()
 
-	p.observer.StopProcessor(context.WithoutCancel(ctx), ProcessorInfo{Name: p.config.Name})
+	p.callObserver(context.WithoutCancel(ctx), "StopProcessor", func() {
+		p.observer.StopProcessor(context.WithoutCancel(ctx), ProcessorInfo{Name: p.config.Name})
+	})
 
 	p.mu.Lock()
 	p.state = stateStopped
@@ -193,75 +250,102 @@ func (p *Processor) finishShutdown(ctx context.Context, done chan struct{}) {
 	p.mu.Unlock()
 }
 
-// run — event loop процессора. Только эта горутина управляет таймером и
-// счётчиком активных задач, поэтому семафор и отдельный канал освобождения
-// слотов не нужны.
+// run — event loop процессора. Только эта горутина управляет тикетами и
+// таймером.
 func (p *Processor) run(ctx context.Context) {
 	defer p.wg.Done()
 
 	s := scheduler{
 		processor:   p,
-		completions: make(chan TaskResult, p.config.Concurrency),
+		tickets:     make([]ticketState, p.config.Concurrency),
+		completions: make(chan completion, p.config.Concurrency),
 	}
 	s.loop(ctx)
 }
 
+// loop обслуживает независимые тикеты: на старте все тикеты готовы и
+// запускаются одновременно; завершившаяся задача с wait=true отправляет свой
+// тикет в cooldown на Interval, а с wait=false сразу возвращает его в работу.
+// Если готовых тикетов нет, event loop спит до ближайшего cooldown или
+// завершения задачи.
 func (s *scheduler) loop(ctx context.Context) {
-	schedule := time.NewTimer(0) // первый запуск сразу после Start
-	defer schedule.Stop()
+	interval := s.processor.config.Interval
+	defer func() {
+		if s.timer != nil {
+			s.timer.Stop()
+		}
+	}()
 
 	for {
+		if ctx.Err() != nil {
+			return
+		}
+
+		s.startReadyTasks(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+
+		scheduleTick := s.scheduleTimer(s.nextReadyAt())
 		select {
 		case <-ctx.Done():
 			return
-		case <-schedule.C:
-			schedule.Reset(s.processor.config.Interval)
-			s.tryLaunchTask(ctx)
-		case result := <-s.completions:
-			s.active--
-			if ctx.Err() != nil {
-				return
-			}
-			if result.Wait {
-				schedule.Reset(s.processor.config.Interval)
-			} else {
-				s.tryLaunchTask(ctx)
-			}
+		case <-scheduleTick:
+			// Ближайший cooldown истёк — startReadyTasks на следующей итерации.
+		case c := <-s.completions:
+			s.complete(c, interval)
 		}
 	}
 }
 
-// tryLaunchTask проверяет лимит конкурентности и WithEnable,
-// после чего запускает задачу.
-func (s *scheduler) tryLaunchTask(ctx context.Context) {
+// startReadyTasks запускает задачи на готовых тикетах. WithEnable вызывается
+// перед запуском каждого готового тикета; при WithEnable = false или ошибке
+// этот тикет уходит в cooldown на Interval, остальные тикеты продолжают
+// работать независимо.
+func (s *scheduler) startReadyTasks(ctx context.Context) {
 	p := s.processor
-	if ctx.Err() != nil {
-		return
-	}
-	if s.active >= p.config.Concurrency {
-		s.notifySkipped(ctx, SkipReasonConcurrencyLimit, nil)
-		return
-	}
-	if p.enable != nil {
-		enabled, err := invokeEnable(ctx, p.enable)
-		if err != nil {
-			s.notifySkipped(ctx, SkipReasonEnableError, err)
+	now := time.Now()
+	for i := range s.tickets {
+		t := &s.tickets[i]
+		if t.running || (!t.readyAt.IsZero() && t.readyAt.After(now)) {
+			continue
+		}
+		if ctx.Err() != nil {
 			return
 		}
-		if !enabled {
-			s.notifySkipped(ctx, SkipReasonDisabled, nil)
-			return
-		}
-	}
 
-	s.active++
+		if p.enable != nil {
+			enabled, err := invokeEnable(ctx, p.enable)
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				s.notifySkipped(ctx, SkipReasonEnableError, err)
+				t.readyAt = time.Now().Add(p.config.Interval)
+				continue
+			}
+			if !enabled {
+				s.notifySkipped(ctx, SkipReasonDisabled, nil)
+				t.readyAt = time.Now().Add(p.config.Interval)
+				continue
+			}
+		}
+
+		s.startTask(ctx, i)
+	}
+}
+
+func (s *scheduler) startTask(ctx context.Context, idx int) {
+	p := s.processor
+	s.tickets[idx].running = true
+	s.tickets[idx].readyAt = time.Time{}
+
 	completions := s.completions
 	p.wg.Go(func() {
 		result := p.executeTask(ctx)
 		select {
-		case completions <- result:
-			// Передаём результат в event loop: он уменьшит active и
-			// запланирует следующий запуск или паузу.
+		case completions <- completion{ticket: idx, result: result}:
+			// Результат получит event loop и освободит тикет.
 		case <-ctx.Done():
 			// Процессор останавливается: event loop уже не читает
 			// completions, поэтому результат не отправляем.
@@ -269,11 +353,69 @@ func (s *scheduler) tryLaunchTask(ctx context.Context) {
 	})
 }
 
+func (s *scheduler) complete(c completion, interval time.Duration) {
+	t := &s.tickets[c.ticket]
+	t.running = false
+	if c.result.Wait {
+		t.readyAt = time.Now().Add(interval)
+		return
+	}
+	t.readyAt = time.Time{}
+}
+
+// nextReadyAt возвращает ближайший срок cooldown среди не выполняющихся
+// тикетов. Zero означает, что ждать нечего: все тикеты running.
+func (s *scheduler) nextReadyAt() time.Time {
+	var next time.Time
+	for i := range s.tickets {
+		t := &s.tickets[i]
+		if t.running || t.readyAt.IsZero() {
+			continue
+		}
+		if next.IsZero() || t.readyAt.Before(next) {
+			next = t.readyAt
+		}
+	}
+	return next
+}
+
+// scheduleTimer переводит единственный таймер на ближайший срок readyAt.
+// nil-канал отключает ветку таймера в select, когда ждать нечего.
+func (s *scheduler) scheduleTimer(next time.Time) <-chan time.Time {
+	if next.IsZero() {
+		if s.timer != nil && !s.timer.Stop() {
+			select {
+			case <-s.timer.C:
+			default:
+			}
+		}
+		return nil
+	}
+
+	delay := max(time.Until(next), 0)
+	if s.timer == nil {
+		s.timer = time.NewTimer(delay)
+		return s.timer.C
+	}
+	if !s.timer.Stop() {
+		select {
+		case <-s.timer.C:
+		default:
+		}
+	}
+	s.timer.Reset(delay)
+	return s.timer.C
+}
+
 func (s *scheduler) notifySkipped(ctx context.Context, reason SkipReason, err error) {
-	s.processor.observer.TaskSkipped(ctx, SkipInfo{
-		Processor: s.processor.config.Name,
+	p := s.processor
+	info := SkipInfo{
+		Processor: p.config.Name,
 		Reason:    reason,
 		Err:       err,
+	}
+	p.callObserver(ctx, "TaskSkipped", func() {
+		p.observer.TaskSkipped(ctx, info)
 	})
 }
 
@@ -285,6 +427,12 @@ func (p *Processor) executeTask(ctx context.Context) TaskResult {
 	defer func() {
 		finishTask(result)
 	}()
+
+	if p.config.TaskTimeout > 0 {
+		var cancel context.CancelFunc
+		taskCtx, cancel = context.WithTimeout(taskCtx, p.config.TaskTimeout)
+		defer cancel()
+	}
 
 	wait, attempts, err := p.executeWithRetry(taskCtx)
 	result.Wait = wait
@@ -337,7 +485,7 @@ func (p *Processor) executeWithRetry(ctx context.Context) (wait bool, attempts i
 		}
 
 		err = handlerErr
-		if attempt == p.config.MaxAttempts || !p.retryIf(handlerErr) {
+		if attempt == p.config.MaxAttempts || IsPermanent(handlerErr) || !p.retryIf(handlerErr) {
 			return true, attempts, err
 		}
 	}

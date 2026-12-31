@@ -142,16 +142,13 @@ func TestObserverLifecycleAndTask(t *testing.T) {
 		"processor.wait":     "true",
 	})
 
+	// TaskSkipped больше не пишет метрику, но остаётся частью интерфейса.
 	obs.TaskSkipped(context.Background(), processor.SkipInfo{
 		Processor: "p",
-		Reason:    processor.SkipReasonConcurrencyLimit,
+		Reason:    processor.SkipReasonDisabled,
 	})
-	metrics = tt.collect(t)
-	if got := sumValue(t, metrics, "processor.skipped", map[string]any{
-		"processor.name":        "p",
-		"processor.skip_reason": "concurrency_limit",
-	}); got != 1 {
-		t.Fatalf("skipped = %v, want 1", got)
+	if _, ok := tt.collect(t)["processor.skipped"]; ok {
+		t.Fatal("processor.skipped must not be registered")
 	}
 
 	obs.StopProcessor(context.Background(), processor.ProcessorInfo{Name: "p"})
@@ -216,7 +213,7 @@ func TestObserverPanicAndNilContext(t *testing.T) {
 	var nilCtx context.Context
 	obs.StartProcessor(nilCtx, processor.ProcessorInfo{Name: "panic"})
 	obs.StopProcessor(nilCtx, processor.ProcessorInfo{Name: "panic"})
-	obs.TaskSkipped(nilCtx, processor.SkipInfo{Processor: "panic", Reason: processor.SkipReasonConcurrencyLimit})
+	obs.TaskSkipped(nilCtx, processor.SkipInfo{Processor: "panic", Reason: processor.SkipReasonDisabled})
 	_, finishAttempt := obs.StartAttempt(nilCtx, processor.AttemptInfo{
 		Processor:   "panic",
 		Attempt:     1,

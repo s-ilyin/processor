@@ -30,8 +30,7 @@ import (
 //   - processor.attempt.duration{processor.name} (histogram, unit s);
 //   - processor.retries{processor.name};
 //   - processor.tasks.in_flight{processor.name} (up/down counter);
-//   - processor.running{processor.name} (up/down counter);
-//   - processor.skipped{processor.name, processor.skip_reason}.
+//   - processor.running{processor.name} (up/down counter).
 type Observer struct {
 	tracer          trace.Tracer
 	tasks           metric.Int64Counter
@@ -41,7 +40,6 @@ type Observer struct {
 	retries         metric.Int64Counter
 	tasksInFlight   metric.Int64UpDownCounter
 	running         metric.Int64UpDownCounter
-	skipped         metric.Int64Counter
 	spanKind        trace.SpanKind
 }
 
@@ -117,14 +115,6 @@ func NewObserver(tracer trace.Tracer, meter metric.Meter, opts ...Option) (*Obse
 	if err != nil {
 		return nil, fmt.Errorf("create processor.running counter: %w", err)
 	}
-	skipped, err := meter.Int64Counter(
-		"processor.skipped",
-		metric.WithDescription("Total number of skipped processor schedule ticks by reason."),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("create processor.skipped counter: %w", err)
-	}
-
 	return &Observer{
 		tracer:          tracer,
 		tasks:           tasks,
@@ -134,7 +124,6 @@ func NewObserver(tracer trace.Tracer, meter metric.Meter, opts ...Option) (*Obse
 		retries:         retries,
 		tasksInFlight:   tasksInFlight,
 		running:         running,
-		skipped:         skipped,
 		spanKind:        cfg.spanKind,
 	}, nil
 }
@@ -230,14 +219,8 @@ func (o *Observer) StartAttempt(ctx context.Context, info processor.AttemptInfo)
 	}
 }
 
-// TaskSkipped реализует processor.Observer.
-func (o *Observer) TaskSkipped(ctx context.Context, info processor.SkipInfo) {
-	ctx = nonNilContext(ctx)
-	o.skipped.Add(ctx, 1, metric.WithAttributes(
-		attribute.String("processor.name", info.Processor),
-		attribute.String("processor.skip_reason", string(info.Reason)),
-	))
-}
+// TaskSkipped реализует processor.Observer. Метрика пропусков не ведётся.
+func (*Observer) TaskSkipped(context.Context, processor.SkipInfo) {}
 
 func taskOutcome(result processor.TaskResult) string {
 	switch {

@@ -3,6 +3,7 @@ package processor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -88,7 +89,7 @@ func (r *eventRecorder) snapshot() (results []TaskResult, attempts []AttemptInfo
 		len(r.stopped)
 }
 
-func TestStartStopLifecycle(t *testing.T) {
+func testStartStopLifecycle(t *testing.T) {
 	t.Parallel()
 
 	rec := newEventRecorder()
@@ -123,7 +124,7 @@ func TestStartStopLifecycle(t *testing.T) {
 	require.Equal(t, []string{"processor_start", "task_finish", "processor_stop"}, order)
 }
 
-func TestStartStopErrors(t *testing.T) {
+func testStartStopErrors(t *testing.T) {
 	t.Parallel()
 
 	cfg := testConfig("errors")
@@ -142,7 +143,7 @@ func TestStartStopErrors(t *testing.T) {
 	require.NotEqual(t, stateRunning, p.state)
 }
 
-func TestParentContextCancellationStopsProcessor(t *testing.T) {
+func testParentContextCancellationStopsProcessor(t *testing.T) {
 	t.Parallel()
 
 	rec := newEventRecorder()
@@ -182,7 +183,7 @@ func TestParentContextCancellationStopsProcessor(t *testing.T) {
 	require.ErrorIs(t, p.Start(t.Context()), ErrStopped)
 }
 
-func TestStopCancelsRunningHandler(t *testing.T) {
+func testStopCancelsRunningHandler(t *testing.T) {
 	t.Parallel()
 
 	cfg := testConfig("stop-cancel")
@@ -216,7 +217,7 @@ func TestStopCancelsRunningHandler(t *testing.T) {
 	}
 }
 
-func TestStopTimeoutAndConcurrentStop(t *testing.T) {
+func testStopTimeoutAndConcurrentStop(t *testing.T) {
 	t.Parallel()
 
 	rec := newEventRecorder()
@@ -272,7 +273,7 @@ func TestStopTimeoutAndConcurrentStop(t *testing.T) {
 	require.NoError(t, p.Stop(t.Context()))
 }
 
-func TestImmediateFirstRunAndWaitFalseRestart(t *testing.T) {
+func testImmediateFirstRunAndWaitFalseRestart(t *testing.T) {
 	t.Parallel()
 
 	var calls atomic.Int32
@@ -291,7 +292,7 @@ func TestImmediateFirstRunAndWaitFalseRestart(t *testing.T) {
 	require.NoError(t, p.Stop(t.Context()))
 }
 
-func TestWaitTrueRespectsInterval(t *testing.T) {
+func testWaitTrueRespectsInterval(t *testing.T) {
 	t.Parallel()
 
 	var calls atomic.Int32
@@ -310,7 +311,7 @@ func TestWaitTrueRespectsInterval(t *testing.T) {
 	require.NoError(t, p.Stop(t.Context()))
 }
 
-func TestConcurrencyLimitAndSkippedEvents(t *testing.T) {
+func testConcurrencyStartsAllTicketsAndNeverExceedsLimit(t *testing.T) {
 	t.Parallel()
 
 	const concurrency = 3
@@ -341,23 +342,153 @@ func TestConcurrencyLimitAndSkippedEvents(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, p.Start(t.Context()))
 
+	// Независимые тикеты запускаются одновременно, а не по одному на тик.
 	require.Eventually(t, func() bool {
-		return maxConcurrent.Load() >= 2
-	}, time.Second, 5*time.Millisecond)
-	_, _, _, skipped, _, _, _ := rec.snapshot()
-	require.Eventually(t, func() bool {
-		_, _, _, skipped, _, _, _ = rec.snapshot()
-		return len(skipped) > 0
+		return maxConcurrent.Load() == concurrency
 	}, time.Second, 5*time.Millisecond)
 
 	require.NoError(t, p.Stop(t.Context()))
 	require.LessOrEqual(t, maxConcurrent.Load(), int32(concurrency))
-	_, _, _, skipped, _, _, _ = rec.snapshot()
-	require.NotEmpty(t, skipped)
-	require.Equal(t, SkipInfo{Processor: "concurrency", Reason: SkipReasonConcurrencyLimit}, skipped[0])
+
+	// Занятый тикет — нормальное ожидание, а не пропуск тика.
+	_, _, _, skipped, _, _, _ := rec.snapshot()
+	require.Empty(t, skipped)
 }
 
-func TestHandlerPanicRecovered(t *testing.T) {
+func testTicketsAreIndependent(t *testing.T) {
+	t.Parallel()
+
+	var calls atomic.Int32
+	slowStarted := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	fastRelaunched := make(chan struct{})
+
+	cfg := testConfig("independent")
+	cfg.Interval = 30 * time.Millisecond
+	cfg.Concurrency = 2
+	cfg.Timeout = time.Hour
+	p, err := NewPeriodTask(cfg, func(context.Context) (bool, error) {
+		switch calls.Add(1) {
+		case 1:
+			close(slowStarted)
+			<-releaseSlow
+		case 2:
+			// Этот тикет завершится быстро и после cooldown должен
+			// запустить следующую задачу, не дожидаясь медленного.
+		case 3:
+			close(fastRelaunched)
+		}
+		return true, nil
+	})
+	require.NoError(t, err)
+	require.NoError(t, p.Start(t.Context()))
+
+	select {
+	case <-slowStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("slow task did not start")
+	}
+	select {
+	case <-fastRelaunched:
+	case <-time.After(2 * time.Second):
+		t.Fatal("fast ticket was blocked by the slow ticket")
+	}
+
+	close(releaseSlow)
+	require.NoError(t, p.Stop(t.Context()))
+}
+
+func testWaitFalseReuseTicketImmediately(t *testing.T) {
+	t.Parallel()
+
+	var calls atomic.Int32
+	cfg := testConfig("reuse-ticket")
+	cfg.Interval = time.Hour
+	cfg.Concurrency = 2
+	p, err := NewPeriodTask(cfg, func(context.Context) (bool, error) {
+		calls.Add(1)
+		return false, nil
+	})
+	require.NoError(t, err)
+	require.NoError(t, p.Start(t.Context()))
+
+	require.Eventually(t, func() bool {
+		return calls.Load() >= 4
+	}, time.Second, 5*time.Millisecond)
+	require.NoError(t, p.Stop(t.Context()))
+}
+
+func testEnableCheckedForEachReadyTicket(t *testing.T) {
+	t.Parallel()
+
+	rec := newEventRecorder()
+	var (
+		enableCalls atomic.Int32
+		started     atomic.Int32
+	)
+	cfg := testConfig("enable-tickets")
+	cfg.Interval = time.Hour
+	cfg.Concurrency = 4
+	p, err := NewPeriodTask(cfg, func(ctx context.Context) (bool, error) {
+		started.Add(1)
+		<-ctx.Done()
+		return true, ctx.Err()
+	}, WithObserver(rec), WithEnable(func(context.Context) (bool, error) {
+		enableCalls.Add(1)
+		return true, nil
+	}))
+	require.NoError(t, err)
+	require.NoError(t, p.Start(t.Context()))
+
+	require.Eventually(t, func() bool {
+		return started.Load() == 4
+	}, time.Second, 5*time.Millisecond)
+	time.Sleep(20 * time.Millisecond)
+	require.NoError(t, p.Stop(t.Context()))
+
+	require.Equal(t, int32(4), enableCalls.Load())
+	_, _, _, skipped, _, _, _ := rec.snapshot()
+	require.Empty(t, skipped)
+}
+
+func testEnableDisabledCoolsDownEachReadyTicket(t *testing.T) {
+	t.Parallel()
+
+	rec := newEventRecorder()
+	var (
+		enableCalls  atomic.Int32
+		handlerCalls atomic.Int32
+	)
+	cfg := testConfig("enable-tickets-disabled")
+	cfg.Interval = 500 * time.Millisecond
+	cfg.Concurrency = 3
+	p, err := NewPeriodTask(cfg, func(context.Context) (bool, error) {
+		handlerCalls.Add(1)
+		return true, nil
+	}, WithObserver(rec), WithEnable(func(context.Context) (bool, error) {
+		enableCalls.Add(1)
+		return false, nil
+	}))
+	require.NoError(t, err)
+	require.NoError(t, p.Start(t.Context()))
+
+	require.Eventually(t, func() bool {
+		_, _, _, skipped, _, _, _ := rec.snapshot()
+		return len(skipped) == 3
+	}, time.Second, 5*time.Millisecond)
+	time.Sleep(20 * time.Millisecond)
+	require.NoError(t, p.Stop(t.Context()))
+
+	require.Zero(t, handlerCalls.Load())
+	require.Equal(t, int32(3), enableCalls.Load())
+	_, _, _, skipped, _, _, _ := rec.snapshot()
+	require.Len(t, skipped, 3)
+	for _, info := range skipped {
+		require.Equal(t, SkipInfo{Processor: "enable-tickets-disabled", Reason: SkipReasonDisabled}, info)
+	}
+}
+
+func testHandlerPanicRecovered(t *testing.T) {
 	t.Parallel()
 
 	rec := newEventRecorder()
@@ -392,7 +523,7 @@ func TestHandlerPanicRecovered(t *testing.T) {
 	require.ErrorAs(t, attemptErrs[0], &panicErr)
 }
 
-func TestPanicErrorUnwrap(t *testing.T) {
+func testPanicErrorUnwrap(t *testing.T) {
 	t.Parallel()
 
 	root := errors.New("inner")
@@ -405,7 +536,7 @@ func TestPanicErrorUnwrap(t *testing.T) {
 	require.NoError(t, nilErr.Unwrap())
 }
 
-func TestMaxAttemptsExact(t *testing.T) {
+func testMaxAttemptsExact(t *testing.T) {
 	t.Parallel()
 
 	rec := newEventRecorder()
@@ -448,7 +579,7 @@ func TestMaxAttemptsExact(t *testing.T) {
 	}
 }
 
-func TestRetryIfStopsRetries(t *testing.T) {
+func testRetryIfStopsRetries(t *testing.T) {
 	t.Parallel()
 
 	rec := newEventRecorder()
@@ -482,7 +613,7 @@ func TestRetryIfStopsRetries(t *testing.T) {
 	require.Len(t, attempts, 1)
 }
 
-func TestRetryBackoffExponential(t *testing.T) {
+func testRetryBackoffExponential(t *testing.T) {
 	t.Parallel()
 
 	rec := newEventRecorder()
@@ -518,7 +649,7 @@ func TestRetryBackoffExponential(t *testing.T) {
 	require.GreaterOrEqual(t, times[2].Sub(times[1]), 45*time.Millisecond)
 }
 
-func TestRetryDelayCalculation(t *testing.T) {
+func testRetryDelayCalculation(t *testing.T) {
 	t.Parallel()
 
 	cfg := testConfig("delay")
@@ -548,7 +679,7 @@ func TestRetryDelayCalculation(t *testing.T) {
 	}
 }
 
-func TestRetryCancelledDuringBackoff(t *testing.T) {
+func testRetryCancelledDuringBackoff(t *testing.T) {
 	t.Parallel()
 
 	rec := newEventRecorder()
@@ -584,7 +715,7 @@ func TestRetryCancelledDuringBackoff(t *testing.T) {
 	require.Len(t, attempts, 1)
 }
 
-func TestAttemptTimeoutCancelsHandler(t *testing.T) {
+func testAttemptTimeoutCancelsHandler(t *testing.T) {
 	t.Parallel()
 
 	rec := newEventRecorder()
@@ -611,7 +742,7 @@ func TestAttemptTimeoutCancelsHandler(t *testing.T) {
 	require.ErrorIs(t, attemptErrs[0], context.DeadlineExceeded)
 }
 
-func TestObserverContextPropagationAndNilFallbacks(t *testing.T) {
+func testObserverContextPropagationAndNilFallbacks(t *testing.T) {
 	t.Parallel()
 
 	type ctxKey string
@@ -691,7 +822,7 @@ func (o observerFuncs) StartAttempt(ctx context.Context, info AttemptInfo) (cont
 	return NopObserver{}.StartAttempt(ctx, info)
 }
 
-func TestObserverNilContextReplaced(t *testing.T) {
+func testObserverNilContextReplaced(t *testing.T) {
 	t.Parallel()
 
 	var finished atomic.Bool
@@ -719,7 +850,7 @@ func TestObserverNilContextReplaced(t *testing.T) {
 	require.True(t, finished.Load())
 }
 
-func TestHandlerReceivesStartContextValues(t *testing.T) {
+func testHandlerReceivesStartContextValues(t *testing.T) {
 	t.Parallel()
 
 	type key struct{}
@@ -741,7 +872,7 @@ func TestHandlerReceivesStartContextValues(t *testing.T) {
 	require.NoError(t, p.Stop(t.Context()))
 }
 
-func TestEnableDisabledSkipsHandler(t *testing.T) {
+func testEnableDisabledSkipsHandler(t *testing.T) {
 	t.Parallel()
 
 	rec := newEventRecorder()
@@ -772,7 +903,7 @@ func TestEnableDisabledSkipsHandler(t *testing.T) {
 	}
 }
 
-func TestEnableErrorSkipsHandler(t *testing.T) {
+func testEnableErrorSkipsHandler(t *testing.T) {
 	t.Parallel()
 
 	rec := newEventRecorder()
@@ -803,7 +934,7 @@ func TestEnableErrorSkipsHandler(t *testing.T) {
 	require.ErrorIs(t, skipped[0].Err, enableErr)
 }
 
-func TestEnablePanicRecovered(t *testing.T) {
+func testEnablePanicRecovered(t *testing.T) {
 	t.Parallel()
 
 	rec := newEventRecorder()
@@ -836,7 +967,7 @@ func TestEnablePanicRecovered(t *testing.T) {
 	require.NotEmpty(t, panicErr.Stack)
 }
 
-func TestEnableCheckedBeforeImmediateRestart(t *testing.T) {
+func testEnableCheckedBeforeImmediateRestart(t *testing.T) {
 	t.Parallel()
 
 	rec := newEventRecorder()
@@ -866,7 +997,7 @@ func TestEnableCheckedBeforeImmediateRestart(t *testing.T) {
 	require.Equal(t, int32(2), enableCalls.Load())
 }
 
-func TestEnableReceivesStartContext(t *testing.T) {
+func testEnableReceivesStartContext(t *testing.T) {
 	t.Parallel()
 
 	type key struct{}
@@ -898,18 +1029,21 @@ func TestEnableReceivesStartContext(t *testing.T) {
 	require.NoError(t, p.Stop(t.Context()))
 }
 
-func TestEnableNotCalledWhenConcurrencyFull(t *testing.T) {
+func testEnableNotCalledWhileTicketsAreRunning(t *testing.T) {
 	t.Parallel()
 
 	rec := newEventRecorder()
 	var enableCalls atomic.Int32
-	started := make(chan struct{})
-	cfg := testConfig("enable-concurrency")
+	started := make(chan struct{}, 1)
+	cfg := testConfig("enable-running")
 	cfg.Interval = 10 * time.Millisecond
-	cfg.Concurrency = 1
+	cfg.Concurrency = 2
 	cfg.Timeout = time.Hour
 	p, err := NewPeriodTask(cfg, func(ctx context.Context) (bool, error) {
-		close(started)
+		select {
+		case started <- struct{}{}:
+		default:
+		}
 		<-ctx.Done()
 		return true, ctx.Err()
 	}, WithObserver(rec), WithEnable(func(context.Context) (bool, error) {
@@ -924,13 +1058,290 @@ func TestEnableNotCalledWhenConcurrencyFull(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("handler did not start")
 	}
-	require.Eventually(t, func() bool {
-		_, _, _, skipped, _, _, _ := rec.snapshot()
-		return len(skipped) >= 1
-	}, time.Second, 5*time.Millisecond)
+	time.Sleep(30 * time.Millisecond)
 
 	require.NoError(t, p.Stop(t.Context()))
-	require.Equal(t, int32(1), enableCalls.Load())
+	require.Equal(t, int32(2), enableCalls.Load())
 	_, _, _, skipped, _, _, _ := rec.snapshot()
-	require.Equal(t, SkipReasonConcurrencyLimit, skipped[0].Reason)
+	require.Empty(t, skipped)
+}
+
+func testPermanentError(t *testing.T) {
+	t.Parallel()
+
+	root := errors.New("root")
+	require.NoError(t, Permanent(nil))
+	require.False(t, IsPermanent(nil))
+	require.False(t, IsPermanent(root))
+
+	marked := Permanent(root)
+	require.True(t, IsPermanent(marked))
+	require.True(t, IsPermanent(fmt.Errorf("wrapped: %w", marked)))
+	require.ErrorIs(t, marked, root)
+	require.Equal(t, "root", marked.Error())
+	require.Same(t, marked, Permanent(marked))
+}
+
+func testPermanentErrorStopsRetries(t *testing.T) {
+	t.Parallel()
+
+	rec := newEventRecorder()
+	root := errors.New("bad input")
+	cfg := testConfig("permanent")
+	cfg.Interval = time.Hour
+	cfg.MaxAttempts = 5
+	cfg.RetryDelay = time.Millisecond
+	cfg.RetryMaxDelay = time.Second
+	var (
+		calls        atomic.Int32
+		predicateHit atomic.Int32
+	)
+	p, err := NewPeriodTask(cfg, func(context.Context) (bool, error) {
+		calls.Add(1)
+		return true, Permanent(root)
+	}, WithObserver(rec), WithRetryIf(func(error) bool {
+		predicateHit.Add(1)
+		return true
+	}))
+	require.NoError(t, err)
+	require.NoError(t, p.Start(t.Context()))
+
+	require.Eventually(t, func() bool {
+		results, _, _, _, _, _, _ := rec.snapshot()
+		return len(results) == 1
+	}, time.Second, 5*time.Millisecond)
+	require.NoError(t, p.Stop(t.Context()))
+
+	results, _, _, _, _, _, _ := rec.snapshot()
+	require.Equal(t, int32(1), calls.Load())
+	require.Zero(t, predicateHit.Load())
+	require.Equal(t, 1, results[0].Attempts)
+	require.ErrorIs(t, results[0].Err, root)
+	require.True(t, IsPermanent(results[0].Err))
+	require.True(t, results[0].Wait)
+}
+
+func testTaskTimeoutStopsRetries(t *testing.T) {
+	t.Parallel()
+
+	rec := newEventRecorder()
+	cfg := testConfig("task-timeout")
+	cfg.Interval = time.Hour
+	cfg.MaxAttempts = 3
+	cfg.Timeout = time.Hour
+	cfg.TaskTimeout = 40 * time.Millisecond
+	cfg.RetryDelay = 200 * time.Millisecond
+	cfg.RetryMaxDelay = time.Second
+	var calls atomic.Int32
+	started := time.Now()
+	p, err := NewPeriodTask(cfg, func(ctx context.Context) (bool, error) {
+		calls.Add(1)
+		<-ctx.Done()
+		return true, ctx.Err()
+	}, WithObserver(rec))
+	require.NoError(t, err)
+	require.NoError(t, p.Start(t.Context()))
+
+	require.Eventually(t, func() bool {
+		results, _, _, _, _, _, _ := rec.snapshot()
+		return len(results) == 1
+	}, time.Second, 5*time.Millisecond)
+	require.NoError(t, p.Stop(t.Context()))
+
+	results, attempts, _, _, _, _, _ := rec.snapshot()
+	require.Less(t, time.Since(started), time.Second)
+	require.Equal(t, int32(1), calls.Load())
+	require.Len(t, results, 1)
+	require.Equal(t, 1, results[0].Attempts)
+	require.ErrorIs(t, results[0].Err, context.DeadlineExceeded)
+	require.True(t, results[0].Wait)
+	require.Len(t, attempts, 1)
+}
+
+type panicOnObserver struct {
+	NopObserver
+	panicMethod string
+}
+
+func (o panicOnObserver) panicIf(method string) {
+	if o.panicMethod == method {
+		panic(method + " panic")
+	}
+}
+
+func (o panicOnObserver) StartProcessor(_ context.Context, _ ProcessorInfo) {
+	o.panicIf("StartProcessor")
+}
+
+func (o panicOnObserver) StopProcessor(_ context.Context, _ ProcessorInfo) {
+	o.panicIf("StopProcessor")
+}
+
+func (o panicOnObserver) StartTask(ctx context.Context, _ TaskInfo) (context.Context, func(TaskResult)) {
+	o.panicIf("StartTask")
+	return ctx, func(TaskResult) { o.panicIf("FinishTask") }
+}
+
+func (o panicOnObserver) StartAttempt(ctx context.Context, _ AttemptInfo) (context.Context, func(error)) {
+	o.panicIf("StartAttempt")
+	return ctx, func(error) { o.panicIf("FinishAttempt") }
+}
+
+func (o panicOnObserver) TaskSkipped(_ context.Context, _ SkipInfo) {
+	o.panicIf("TaskSkipped")
+}
+
+func testObserverPanicsAreRecovered(t *testing.T) {
+	t.Parallel()
+
+	methods := []string{
+		"StartProcessor",
+		"StartTask",
+		"StartAttempt",
+		"FinishAttempt",
+		"FinishTask",
+		"TaskSkipped",
+		"StopProcessor",
+	}
+	for _, method := range methods {
+		t.Run(method, func(t *testing.T) {
+			t.Parallel()
+
+			panics := make(chan ObserverPanicInfo, 16)
+			handlerDone := make(chan struct{}, 1)
+			cfg := testConfig("observer-panic-" + method)
+			cfg.Interval = time.Hour
+			opts := []Option{
+				WithObserver(panicOnObserver{panicMethod: method}),
+				WithObserverPanicHandler(func(_ context.Context, info ObserverPanicInfo) {
+					panics <- info
+				}),
+			}
+			if method == "TaskSkipped" {
+				opts = append(opts, WithEnable(func(context.Context) (bool, error) {
+					return false, nil
+				}))
+			}
+			p, err := NewPeriodTask(cfg, func(context.Context) (bool, error) {
+				select {
+				case handlerDone <- struct{}{}:
+				default:
+				}
+				return true, nil
+			}, opts...)
+			require.NoError(t, err)
+			require.NoError(t, p.Start(t.Context()))
+
+			if method == "StopProcessor" {
+				require.NoError(t, p.Stop(t.Context()))
+			}
+			select {
+			case info := <-panics:
+				require.Equal(t, cfg.Name, info.Processor)
+				require.Equal(t, method, info.Method)
+				require.NotNil(t, info.Panic)
+				require.Equal(t, method+" panic", info.Panic.Value)
+				require.NotEmpty(t, info.Panic.Stack)
+			case <-time.After(2 * time.Second):
+				t.Fatalf("panic in %s was not reported", method)
+			}
+
+			if method == "TaskSkipped" {
+				require.NoError(t, p.Stop(t.Context()))
+				return
+			}
+			if method != "StopProcessor" {
+				select {
+				case <-handlerDone:
+				case <-time.After(2 * time.Second):
+					t.Fatal("handler did not run after observer panic")
+				}
+				require.NoError(t, p.Stop(t.Context()))
+			}
+		})
+	}
+}
+
+func testObserverPanicHandlerPanicIsSwallowed(t *testing.T) {
+	t.Parallel()
+
+	handlerDone := make(chan struct{})
+	cfg := testConfig("observer-panic-handler")
+	cfg.Interval = time.Hour
+	p, err := NewPeriodTask(cfg, func(context.Context) (bool, error) {
+		close(handlerDone)
+		return true, nil
+	},
+		WithObserver(panicOnObserver{panicMethod: "StartProcessor"}),
+		WithObserverPanicHandler(func(context.Context, ObserverPanicInfo) {
+			panic("panic handler boom")
+		}),
+	)
+	require.NoError(t, err)
+	require.NoError(t, p.Start(t.Context()))
+	select {
+	case <-handlerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler did not run")
+	}
+	require.NoError(t, p.Stop(t.Context()))
+}
+
+func TestLifecycle(t *testing.T) {
+	t.Parallel()
+
+	t.Run("start and stop", testStartStopLifecycle)
+	t.Run("start and stop errors", testStartStopErrors)
+	t.Run("parent context cancellation", testParentContextCancellationStopsProcessor)
+	t.Run("stop cancels running handler", testStopCancelsRunningHandler)
+	t.Run("stop timeout and concurrent stop", testStopTimeoutAndConcurrentStop)
+}
+
+func TestScheduling(t *testing.T) {
+	t.Parallel()
+
+	t.Run("wait false restarts immediately", testImmediateFirstRunAndWaitFalseRestart)
+	t.Run("wait true respects interval", testWaitTrueRespectsInterval)
+	t.Run("concurrency starts all tickets", testConcurrencyStartsAllTicketsAndNeverExceedsLimit)
+	t.Run("tickets are independent", testTicketsAreIndependent)
+	t.Run("wait false reuses ticket", testWaitFalseReuseTicketImmediately)
+}
+
+func TestEnable(t *testing.T) {
+	t.Parallel()
+
+	t.Run("checked for each ready ticket", testEnableCheckedForEachReadyTicket)
+	t.Run("disabled cools down each ready ticket", testEnableDisabledCoolsDownEachReadyTicket)
+	t.Run("disabled skips handler", testEnableDisabledSkipsHandler)
+	t.Run("error skips handler", testEnableErrorSkipsHandler)
+	t.Run("panic is recovered", testEnablePanicRecovered)
+	t.Run("checked before immediate restart", testEnableCheckedBeforeImmediateRestart)
+	t.Run("receives start context", testEnableReceivesStartContext)
+	t.Run("not called while tickets are running", testEnableNotCalledWhileTicketsAreRunning)
+}
+
+func TestRetriesAndErrors(t *testing.T) {
+	t.Parallel()
+
+	t.Run("handler panic is recovered", testHandlerPanicRecovered)
+	t.Run("panic error unwrap", testPanicErrorUnwrap)
+	t.Run("max attempts exact", testMaxAttemptsExact)
+	t.Run("retry if stops retries", testRetryIfStopsRetries)
+	t.Run("retry backoff is exponential", testRetryBackoffExponential)
+	t.Run("retry delay calculation", testRetryDelayCalculation)
+	t.Run("retry is cancelled during backoff", testRetryCancelledDuringBackoff)
+	t.Run("attempt timeout cancels handler", testAttemptTimeoutCancelsHandler)
+	t.Run("permanent error", testPermanentError)
+	t.Run("permanent error stops retries", testPermanentErrorStopsRetries)
+	t.Run("task timeout stops retries", testTaskTimeoutStopsRetries)
+}
+
+func TestObserver(t *testing.T) {
+	t.Parallel()
+
+	t.Run("context propagation and nil fallbacks", testObserverContextPropagationAndNilFallbacks)
+	t.Run("nil context replaced", testObserverNilContextReplaced)
+	t.Run("handler receives start context values", testHandlerReceivesStartContextValues)
+	t.Run("observer panics are recovered", testObserverPanicsAreRecovered)
+	t.Run("observer panic handler panic is swallowed", testObserverPanicHandlerPanicIsSwallowed)
 }

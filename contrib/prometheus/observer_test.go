@@ -149,15 +149,19 @@ func TestObserverLifecycleAndTaskMetrics(t *testing.T) {
 		t.Fatalf("panic tasks = %v, want 1", got)
 	}
 
+	// TaskSkipped больше не пишет метрику, но остаётся частью интерфейса.
 	obs.TaskSkipped(context.Background(), processor.SkipInfo{
 		Processor: "p",
-		Reason:    processor.SkipReasonConcurrencyLimit,
+		Reason:    processor.SkipReasonDisabled,
 	})
-	if got := metricValue(t, reg, "processor_skipped_total", map[string]string{
-		"processor": "p",
-		"reason":    "concurrency_limit",
-	}); got != 1 {
-		t.Fatalf("skipped = %v, want 1", got)
+	if families, err := reg.Gather(); err != nil {
+		t.Fatalf("Gather: %v", err)
+	} else {
+		for _, family := range families {
+			if family.GetName() == "processor_skipped_total" {
+				t.Fatal("processor_skipped_total must not be registered")
+			}
+		}
 	}
 
 	obs.StopProcessor(context.Background(), processor.ProcessorInfo{Name: "p"})

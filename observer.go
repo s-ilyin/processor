@@ -3,6 +3,7 @@ package processor
 import (
 	"context"
 	"fmt"
+	"runtime/debug"
 )
 
 // ProcessorInfo описывает событие жизненного цикла процессора.
@@ -28,8 +29,6 @@ type AttemptInfo struct {
 type SkipReason string
 
 const (
-	// SkipReasonConcurrencyLimit — все слоты Concurrency заняты.
-	SkipReasonConcurrencyLimit SkipReason = "concurrency_limit"
 	// SkipReasonDisabled — проверка WithEnable вернула false.
 	SkipReasonDisabled SkipReason = "disabled"
 	// SkipReasonEnableError — проверка WithEnable вернула ошибку или панику.
@@ -56,6 +55,17 @@ type TaskResult struct {
 	Attempts int
 	// Panicked — true, если handler завершился паникой.
 	Panicked bool
+}
+
+// ObserverPanicInfo описывает панику в методе Observer.
+type ObserverPanicInfo struct {
+	// Processor — имя процессора.
+	Processor string
+	// Method — имя метода Observer: StartProcessor, StopProcessor,
+	// StartTask, FinishTask, StartAttempt, FinishAttempt или TaskSkipped.
+	Method string
+	// Panic — перехваченная паника со stack trace.
+	Panic *PanicError
 }
 
 // PanicError содержит значение паники и стек горутины handler.
@@ -92,6 +102,11 @@ func (e *PanicError) Unwrap() error {
 // StartProcessor вызывается при успешном старте до запуска первой задачи.
 // StopProcessor вызывается один раз после завершения event loop и всех задач
 // (в том числе при отмене контекста Start без явного вызова Stop).
+//
+// Паника в любом методе Observer или в возвращённой им функции завершения
+// перехватывается, не останавливает процессор и передаётся в обработчик
+// WithObserverPanicHandler (если он задан). Блокировка внутри Observer
+// по-прежнему задерживает event loop и должна быть исключена реализацией.
 type Observer interface {
 	StartProcessor(ctx context.Context, info ProcessorInfo)
 	StopProcessor(ctx context.Context, info ProcessorInfo)
@@ -125,30 +140,99 @@ func (NopObserver) StartAttempt(ctx context.Context, _ AttemptInfo) (context.Con
 // TaskSkipped реализует Observer.
 func (NopObserver) TaskSkipped(context.Context, SkipInfo) {}
 
+func (p *Processor) callObserver(ctx context.Context, method string, fn func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			p.reportObserverPanic(ctx, method, &PanicError{Value: r, Stack: debug.Stack()})
+		}
+	}()
+	fn()
+}
+
+func (p *Processor) reportObserverPanic(ctx context.Context, method string, panicErr *PanicError) {
+	if p.observerPanicHandler == nil {
+		return
+	}
+	info := ObserverPanicInfo{
+		Processor: p.config.Name,
+		Method:    method,
+		Panic:     panicErr,
+	}
+	defer func() {
+		// Паника в самом обработчике не должна ронять процессор.
+		_ = recover()
+	}()
+	p.observerPanicHandler(ctx, info)
+}
+
 func (p *Processor) startTask(ctx context.Context, info TaskInfo) (context.Context, func(TaskResult)) {
 	if p.observer == nil {
 		return ctx, func(TaskResult) {}
 	}
-	observedCtx, finish := p.observer.StartTask(ctx, info)
+	observedCtx, finish, panicErr := p.safeStartTask(ctx, info)
+	if panicErr != nil {
+		p.reportObserverPanic(ctx, "StartTask", panicErr)
+		return ctx, func(TaskResult) {}
+	}
 	if observedCtx == nil {
 		observedCtx = ctx
 	}
 	if finish == nil {
 		return observedCtx, func(TaskResult) {}
 	}
-	return observedCtx, finish
+	return observedCtx, func(result TaskResult) {
+		p.callObserver(ctx, "FinishTask", func() {
+			finish(result)
+		})
+	}
+}
+
+func (p *Processor) safeStartTask(ctx context.Context, info TaskInfo) (
+	observedCtx context.Context,
+	finish func(TaskResult),
+	panicErr *PanicError,
+) {
+	defer func() {
+		if r := recover(); r != nil {
+			panicErr = &PanicError{Value: r, Stack: debug.Stack()}
+		}
+	}()
+	observedCtx, finish = p.observer.StartTask(ctx, info)
+	return observedCtx, finish, nil
 }
 
 func (p *Processor) startAttempt(ctx context.Context, info AttemptInfo) (context.Context, func(error)) {
 	if p.observer == nil {
 		return ctx, func(error) {}
 	}
-	observedCtx, finish := p.observer.StartAttempt(ctx, info)
+	observedCtx, finish, panicErr := p.safeStartAttempt(ctx, info)
+	if panicErr != nil {
+		p.reportObserverPanic(ctx, "StartAttempt", panicErr)
+		return ctx, func(error) {}
+	}
 	if observedCtx == nil {
 		observedCtx = ctx
 	}
 	if finish == nil {
 		return observedCtx, func(error) {}
 	}
-	return observedCtx, finish
+	return observedCtx, func(err error) {
+		p.callObserver(ctx, "FinishAttempt", func() {
+			finish(err)
+		})
+	}
+}
+
+func (p *Processor) safeStartAttempt(ctx context.Context, info AttemptInfo) (
+	observedCtx context.Context,
+	finish func(error),
+	panicErr *PanicError,
+) {
+	defer func() {
+		if r := recover(); r != nil {
+			panicErr = &PanicError{Value: r, Stack: debug.Stack()}
+		}
+	}()
+	observedCtx, finish = p.observer.StartAttempt(ctx, info)
+	return observedCtx, finish, nil
 }
