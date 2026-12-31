@@ -1,70 +1,77 @@
 package processor
 
-import (
-	"context"
-	"log/slog"
-
-	"github.com/prometheus/client_golang/prometheus"
-)
+import "context"
 
 // Option — функциональная опция для NewPeriodTask.
 type Option func(*options)
 
 type options struct {
-	registry prometheus.Registerer
-	logger   *slog.Logger
-
-	onStart func(ctx context.Context)
-	onStop  func(ctx context.Context)
-	onError func(ctx context.Context, err error)
-	onPanic func(ctx context.Context, val any)
+	observer             Observer
+	observerPanicHandler func(context.Context, ObserverPanicInfo)
+	retryIf              func(error) bool
+	enable               func(context.Context) (bool, error)
 }
 
 func defaultOptions() options {
-	return options{
-		registry: nil, // nil = prometheus.DefaultRegisterer (см. newMetrics)
-		logger:   slog.Default(),
-	}
+	return options{}
 }
 
-// WithPromRegistry задаёт prometheus.Registerer, в который будут
-// зарегистрированы метрики процессора. Если не задан — используется
-// prometheus.DefaultRegisterer. Повторная регистрация тех же самых
-// коллекторов в одном реестре безопасна (несколько Processor-ов
-// могут делить один реестр).
-func WithPromRegistry(reg prometheus.Registerer) Option {
+// WithObserver подключает хук наблюдаемости процессора. Если observer == nil,
+// используется NopObserver.
+func WithObserver(observer Observer) Option {
 	return func(o *options) {
-		o.registry = reg
+		o.observer = observer
 	}
 }
 
-// WithLogger задаёт логгер. По умолчанию slog.Default().
-func WithLogger(l *slog.Logger) Option {
+// WithObserverPanicHandler задаёт обработчик паник в методах Observer и в
+// возвращённых Observer функциях завершения. Вызывается синхронно в горутине
+// процессора; паника внутри самого обработчика перехватывается. Если
+// обработчик не задан, паники Observer игнорируются, а процессор продолжает
+// работу. Nil-функция игнорируется.
+func WithObserverPanicHandler(fn func(ctx context.Context, info ObserverPanicInfo)) Option {
 	return func(o *options) {
-		o.logger = l
+		if fn != nil {
+			o.observerPanicHandler = fn
+		}
 	}
 }
 
-// WithOnStart задаёт колбэк, вызываемый после запуска event loop.
-// Хук должен быть неблокирующим.
-func WithOnStart(fn func(ctx context.Context)) Option {
-	return func(o *options) { o.onStart = fn }
+// WithRetryIf задаёт предикат, решающий, стоит ли повторять попытку после
+// ошибки. По умолчанию повторяются все ошибки, пока не исчерпан MaxAttempts.
+// Ошибки, помеченные Permanent, не повторяются независимо от предиката.
+// Nil-предикат игнорируется.
+func WithRetryIf(fn func(error) bool) Option {
+	return func(o *options) {
+		if fn != nil {
+			o.retryIf = fn
+		}
+	}
 }
 
-// WithOnStop задаёт колбэк, вызываемый после остановки всех задач
-// и завершения event loop. Хук должен быть неблокирующим.
-func WithOnStop(fn func(ctx context.Context)) Option {
-	return func(o *options) { o.onStop = fn }
-}
-
-// WithOnError задаёт колбэк, вызываемый при исчерпании всех попыток
-// (последняя попытка тоже вернула ошибку). Хук должен быть неблокирующим.
-func WithOnError(fn func(ctx context.Context, err error)) Option {
-	return func(o *options) { o.onError = fn }
-}
-
-// WithOnPanic задаёт колбэк, вызываемый при панике в хендлере.
-// Хук должен быть неблокирующим.
-func WithOnPanic(fn func(ctx context.Context, panicVal any)) Option {
-	return func(o *options) { o.onPanic = fn }
+// WithEnable задаёт проверку, нужно ли запускать задачу на готовом тикете.
+// Проверка вызывается в event loop перед запуском каждого готового тикета, в
+// том числе перед немедленным перезапуском после wait=false. Внутри одной
+// задачи при повторах (retry) проверка не вызывается.
+//
+// Семантика:
+//   - enabled == true, err == nil — handler запускается на этом тикете;
+//   - enabled == false, err == nil — handler не вызывается, тикет уходит в
+//     cooldown на Interval, а Observer.TaskSkipped получает причину
+//     SkipReasonDisabled;
+//   - err != nil — handler не вызывается, тикет уходит в cooldown на Interval,
+//     а Observer.TaskSkipped получает причину SkipReasonEnableError и ошибку в
+//     SkipInfo.Err;
+//   - паника внутри проверки перехватывается и передаётся как *PanicError с
+//     причиной SkipReasonEnableError.
+//
+// Проверка должна быть быстрой и не блокировать event loop; контекст
+// отменяется при остановке процессора. Nil-функция игнорируется (задача
+// выполняется всегда).
+func WithEnable(fn func(ctx context.Context) (bool, error)) Option {
+	return func(o *options) {
+		if fn != nil {
+			o.enable = fn
+		}
+	}
 }
